@@ -14,10 +14,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from monitor import (BingX, FIVE_MINUTES, SHORT_MAX_RETRACE_PCT,
+from monitor import (BingX, FIVE_MINUTES, FOCUSED_SHORTS, FOCUS_END_MS,
+                     FOCUS_START_MS, SHORT_MAX_RETRACE_PCT,
                      SHORT_MAX_RISK_PCT, SHORT_MIN_OLD_PEAK_MULTIPLE,
                      SHORT_MIN_PUMP_PCT, SHORT_MIN_REWARD_RISK,
-                     SHORT_MIN_ROUTE_PCT, number, scan_market, utc)
+                     SHORT_MIN_ROUTE_PCT, evaluate_focused_short, number,
+                     scan_market, utc)
 from performance import (advance_evaluations, mark_digest_sent, prepare_digest,
                          prepare_milestone_report, record_alert, render_digest)
 from state_store import configured_store
@@ -348,6 +350,57 @@ def refresh_entry(signal: dict, ticker, book: dict, now_ms: int) -> dict:
     return latest
 
 
+def process_focused_alerts(client: BingX, store, state: dict) -> list[str]:
+    """Check the two requested contracts before the slower whole-market scan."""
+    now_ms = int(time.time() * 1000)
+    if not FOCUS_START_MS <= now_ms <= FOCUS_END_MS:
+        return []
+    try:
+        tradable = client.contracts()
+    except Exception as error:
+        return [f"Focused contract check: {error}"]
+    failures = []
+    for symbol in FOCUSED_SHORTS:
+        if symbol not in tradable:
+            failures.append(f"Focused {symbol}: contract unavailable")
+            continue
+        try:
+            now_ms = int(time.time() * 1000)
+            ticker = client.ticker(symbol)
+            bars = client.bars(symbol, "5m", 400)
+            signal = evaluate_focused_short(ticker, bars, now_ms)
+            if not signal:
+                continue
+            signal["price_precision"] = client.price_precisions.get(symbol)
+            if not select_alerts([signal], state, int(time.time() * 1000)):
+                continue
+            ticker = client.ticker(symbol)
+            book = client.depth(symbol)
+            signal = refresh_entry(signal, ticker, book, int(time.time() * 1000))
+        except ValueError as error:
+            print(f"Skipped focused {symbol}: {error}")
+            continue
+        except RuntimeError as error:
+            failures.append(f"Focused {symbol}: {error}")
+            continue
+        try:
+            token, chat_id = telegram_credentials()
+            strategy_version = os.environ.get("GITHUB_SHA", "local") + ":" + signal["focus_id"]
+            record_alert(signal, {}, int(time.time() * 1000), strategy_version)
+            message_id = telegram_send(token, chat_id, message(signal))
+            sent_at_ms = int(time.time() * 1000)
+            state.setdefault("evaluations", []).append(record_alert(
+                signal, {}, sent_at_ms, strategy_version))
+            mark_sent(signal, state)
+            state.setdefault("alert_history", []).append({
+                "at_ms": sent_at_ms, "side": "short"})
+            store.save(state)
+            print(f"Telegram accepted focused {symbol} message_id={message_id}")
+        except Exception as error:
+            failures.append(f"Focused {symbol} delivery: {error}")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="Read public markets, print; do not send or save")
@@ -364,6 +417,7 @@ def main() -> int:
     before = json.dumps(state, sort_keys=True)
     now_ms = int(time.time() * 1000)
     client = BingX()
+    focused_failures = [] if args.dry_run else process_focused_alerts(client, store, state)
     signals, coverage = scan_market(client, now_ms, state.get("history", {}),
                                     state.get("price_snapshots", {}),
                                     state.get("oi_snapshots", {}), include_momentum=True)
@@ -399,7 +453,7 @@ def main() -> int:
             print(message(signal))
         return 0
     token, chat_id = telegram_credentials()
-    failures = []
+    failures = focused_failures
     for signal in alerts:
         try:
             context = client.context(signal["symbol"])

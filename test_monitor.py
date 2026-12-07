@@ -74,6 +74,73 @@ class MonitorTests(unittest.TestCase):
         mark_sent(result, state)
         self.assertEqual(select_alerts([result], state, start + 50 * 60_000), [])
 
+    def test_zeta_pump_replay_flags_second_lower_high_before_old_support(self):
+        """Frozen 5m candles from 7 Dec; the old 0.04358 rule missed this turn."""
+        start = FOCUS_START_MS
+        bars = [Bar(start - (30 - index) * FIVE, 0.05, 0.0501,
+                    0.0499, 0.05, 2_000_000) for index in range(30)]
+        bars += [Bar(start + index * FIVE, 0.05, 0.0501,
+                     0.0499, 0.05, 2_000_000) for index in range(14)]
+        turns = [
+            (0.05395, 0.05597, 0.05375, 0.05408, 2_047_764),
+            (0.05408, 0.05425, 0.05253, 0.05334, 1_132_181),
+            (0.05334, 0.05373, 0.04925, 0.04940, 4_360_923),
+            (0.04940, 0.05089, 0.04898, 0.05048, 2_897_151),
+            (0.05048, 0.05048, 0.04788, 0.04839, 2_180_641),
+            (0.04839, 0.05017, 0.04804, 0.04996, 2_321_343),
+            (0.04996, 0.05080, 0.04817, 0.04821, 1_366_822),
+            (0.04821, 0.04882, 0.04740, 0.04780, 2_002_852),
+        ]
+        for index, (opened, high, low, close, volume) in enumerate(turns):
+            bars.append(Bar(start + (14 + index) * FIVE,
+                            opened, high, low, close, volume))
+        signals = []
+        for index in range(44, len(bars)):
+            bar = bars[index]
+            now = bar.start_ms + FIVE + 1000
+            ticker = Ticker("ZETA-USDT", bar.close, 0.05597, 0.02938,
+                            1_800_000, bar.close * 0.9998,
+                            bar.close * 1.0002, now)
+            signal = evaluate_focused_short(ticker, bars[:index + 1], now)
+            if signal:
+                signals.append((now, signal))
+        self.assertEqual([when for when, _ in signals],
+                         [start + 105 * 60_000 + 1000,
+                          start + 110 * 60_000 + 1000])
+        self.assertLess(signals[0][1]["entry"], 0.05)
+        self.assertGreater(signals[0][1]["entry"], 0.04358)
+
+    def test_focused_alert_is_sent_and_persisted_before_full_scan(self):
+        now = FOCUS_START_MS + 45 * 60_000
+        signal = {"symbol": "ZETA-USDT", "stage": "reversal",
+                  "focus_watch": True, "focus_id": "2026-12-07-zeta",
+                  "actionable": True, "event_ms": now - FIVE,
+                  "base_route_pct": 30, "reward_risk": 3,
+                  "entry": 0.04821, "stop": 0.051054,
+                  "focus_support": 0.0508}
+        client = Mock()
+        client.contracts.return_value = {"POWER-USDT", "ZETA-USDT"}
+        client.price_precisions = {"ZETA-USDT": 5}
+        client.ticker.side_effect = lambda symbol: Ticker(
+            symbol, 0.04821, 0.05597, 0.02938, 2_000_000,
+            0.04820, 0.04822, now)
+        store = Mock()
+        state = {"episodes": {}}
+        with (patch.object(run_monitor.time, "time", return_value=now / 1000),
+              patch.object(run_monitor, "evaluate_focused_short",
+                           side_effect=lambda ticker, *_: signal if
+                           ticker.symbol == "ZETA-USDT" else None),
+              patch.object(run_monitor, "refresh_entry", return_value=signal),
+              patch.object(run_monitor, "record_alert", return_value={"id": "focus"}),
+              patch.object(run_monitor, "message", return_value="entry"),
+              patch.object(run_monitor, "telegram_credentials", return_value=("token", "chat")),
+              patch.object(run_monitor, "telegram_send", return_value=42) as send):
+            self.assertEqual(run_monitor.process_focused_alerts(client, store, state), [])
+        send.assert_called_once()
+        store.save.assert_called_once()
+        self.assertTrue(state["episodes"]["ZETA-USDT#focus#2026-12-07-zeta"]
+                        ["reversal_sent"])
+
     def test_focused_power_requires_rebound_and_does_not_chase_old_drop(self):
         start = FOCUS_START_MS
         bars = [Bar(start - (36 - index) * FIVE, 0.169, 0.1691,
@@ -386,6 +453,7 @@ class MonitorTests(unittest.TestCase):
                     "oi_failures": 0}
         with (patch.object(run_monitor, "configured_store", return_value=store),
               patch.object(run_monitor, "BingX", return_value=client),
+              patch.object(run_monitor, "process_focused_alerts", return_value=[]),
               patch.object(run_monitor, "scan_market", return_value=([signal], coverage)) as scan,
               patch.object(run_monitor, "select_alerts", return_value=[]),
               patch.object(run_monitor, "refresh_entry", return_value=signal),
@@ -429,6 +497,7 @@ class MonitorTests(unittest.TestCase):
                     "oi_failures": 0}
         with (patch.object(run_monitor, "configured_store", return_value=store),
               patch.object(run_monitor, "BingX", return_value=client),
+              patch.object(run_monitor, "process_focused_alerts", return_value=[]),
               patch.object(run_monitor, "scan_market", return_value=([signal], coverage)),
               patch.object(run_monitor, "advance_evaluations", return_value={"pending": 1}),
               patch.object(run_monitor, "prepare_milestone_report", return_value=None),

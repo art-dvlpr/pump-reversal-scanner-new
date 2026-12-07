@@ -278,11 +278,111 @@ def closed_fifteen_minute_bars(bars: list[Bar], now_ms: int) -> list[Bar]:
     return result
 
 
+def focused_short_signal(ticker: Ticker, setup: dict, now_ms: int, peak: Bar,
+                         event: Bar, stop: float, support: float,
+                         volume_ratio: float, description: str,
+                         max_retrace_pct: float) -> dict | None:
+    """Apply the same route, liquidity and freshness checks to both patterns."""
+    entry = event.close
+    closed_at = event.start_ms + FIVE_MINUTES
+    if not (entry > 0 and stop > entry and
+            0 <= now_ms - closed_at <= 15 * 60_000 and
+            entry * 0.98 <= ticker.price <= entry * 1.01 and
+            ticker.price <= support * 1.001 and
+            ticker.turnover_usdt >= 300_000 and ticker.spread_pct <= 0.5):
+        return None
+    base = setup["base"]
+    pump_pct = 100 * (peak.high / base - 1)
+    retrace_pct = 100 * (1 - entry / peak.high)
+    risk_pct = 100 * (stop / entry - 1)
+    pump_target = base + 0.1 * (peak.high - base)
+    base_route_pct = 100 * (1 - pump_target / entry)
+    reward_risk = SHORT_MIN_ROUTE_PCT / risk_pct
+    if not (pump_pct >= SHORT_MIN_PUMP_PCT and 1 <= retrace_pct <= max_retrace_pct and
+            base_route_pct >= SHORT_MIN_ROUTE_PCT and
+            reward_risk >= SHORT_MIN_REWARD_RISK and risk_pct <= SHORT_MAX_RISK_PCT):
+        return None
+    return {
+        "exchange": "BingX", "symbol": ticker.symbol, "stage": "reversal",
+        "focus_watch": True, "focus_id": setup["id"], "focus_support": support,
+        "observed_utc": utc(now_ms), "last_closed_utc": utc(closed_at),
+        "event_utc": utc(closed_at), "event_ms": event.start_ms,
+        "peak_utc": utc(peak.start_ms), "peak_ms": peak.start_ms,
+        "peak": peak.high, "pump_base": base, "pump_target": pump_target,
+        "base_route_pct": round(base_route_pct, 1),
+        "main_target": entry * (1 - SHORT_MIN_ROUTE_PCT / 100),
+        "route_pct": SHORT_MIN_ROUTE_PCT, "reward_risk": round(reward_risk, 1),
+        "price": ticker.price, "pump_pct": round(pump_pct, 1),
+        "rebound3h_pct": None, "retrace_pct": round(retrace_pct, 1),
+        "range24_pct": round(ticker.range_pct, 1),
+        "turnover_usdt": round(ticker.turnover_usdt),
+        "spread_pct": round(ticker.spread_pct, 3),
+        "volume_ratio": round(volume_ratio, 2),
+        "reversal_type": description,
+        "level": support, "entry": entry, "stop": stop,
+        "target1": entry * (1 - SHORT_MIN_ROUTE_PCT / 100),
+        "risk_pct": round(risk_pct, 2), "actionable": True,
+        "historical_high": None, "old_peak_multiple": None,
+    }
+
+
+def focused_failed_retest(ticker: Ticker, bars: list[Bar], now_ms: int,
+                          setup: dict) -> dict | None:
+    """A lower-high rejection after a real pullback, before the old support falls."""
+    closed = closed_bars(bars, now_ms)
+    if len(closed) < 30 or closed[-1].start_ms < FOCUS_START_MS or \
+            now_ms - (closed[-1].start_ms + FIVE_MINUTES) > 10 * 60_000:
+        return None
+    recent = [bar for bar in closed if bar.start_ms >= FOCUS_START_MS]
+    if len(recent) < 5:
+        return None
+    peak_index = max(range(len(recent)), key=lambda index: recent[index].high)
+    peak = recent[peak_index]
+    last = recent[-1]
+    if peak_index > len(recent) - 4 or last.close >= last.open:
+        return None
+    after_peak = recent[max(peak_index + 1, len(recent) - 9):-1]
+    if len(after_peak) < 5:
+        return None
+    trough = min(after_peak, key=lambda bar: bar.low)
+    if 100 * (1 - trough.low / peak.high) < 8:
+        return None
+    # A rejection can occur on the first retest candle. A second pattern
+    # catches the later break below that trough after a lower high.
+    rejection = (last.high >= trough.low * 1.02 and
+                 last.high <= peak.high * 0.985 and
+                 last.close <= last.high * 0.96)
+    trough_index = recent.index(trough)
+    retest_bars = recent[trough_index + 1:-1]
+    lower_high = max((bar.high for bar in retest_bars), default=0)
+    breakdown = (len(retest_bars) >= 2 and
+                 trough.low * 1.015 <= lower_high <= peak.high * 0.985 and
+                 last.close < trough.low)
+    if not (rejection or breakdown):
+        return None
+    volumes = [bar.volume for bar in closed[-25:-1] if bar.volume > 0]
+    if len(volumes) < 12:
+        return None
+    baseline = statistics.median(volumes)
+    volume_ratio = last.volume / baseline if baseline > 0 else 0
+    if volume_ratio < (0.6 if rejection else 0.8):
+        return None
+    stop = max(last.high if rejection else 0, lower_high) * 1.005
+    support = max(last.high if rejection else 0, trough.low)
+    return focused_short_signal(
+        ticker, setup, now_ms, peak, last, stop, support, volume_ratio,
+        "отказ от более низкого максимума" if rejection else
+        "пробой минимума после более низкого максимума", 18)
+
+
 def evaluate_focused_short(ticker: Ticker, bars: list[Bar], now_ms: int) -> dict | None:
-    """Confirm a fresh breakdown for the two time-limited, one-alert watches."""
+    """Confirm a fresh reversal for the two time-limited, one-alert watches."""
     setup = FOCUSED_SHORTS.get(ticker.symbol)
     if not setup or not FOCUS_START_MS <= now_ms <= FOCUS_END_MS:
         return None
+    retest = focused_failed_retest(ticker, bars, now_ms, setup)
+    if retest:
+        return retest
     candles = closed_fifteen_minute_bars(bars, now_ms)
     if len(candles) < 13:
         return None
@@ -307,52 +407,24 @@ def evaluate_focused_short(ticker: Ticker, bars: list[Bar], now_ms: int) -> dict
     peak = max(since_start, key=lambda item: item.high)
     if peak.start_ms > last.start_ms:
         return None
-    base = setup["base"]
-    pump_pct = 100 * (peak.high / base - 1)
     retrace_pct = 100 * (1 - last.close / peak.high)
-    entry = last.close
-    stop = peak.high * 1.005
-    risk_pct = 100 * (stop / entry - 1)
-    pump_target = base + 0.1 * (peak.high - base)
-    base_route_pct = 100 * (1 - pump_target / entry)
-    reward_risk = (SHORT_MIN_ROUTE_PCT / risk_pct) if risk_pct > 0 else 0
     level = next(((support, description) for support, rebound, min_retrace,
                   min_volume, requires_trend, description in setup["levels"]
-                  if support * 0.97 <= entry < support * 0.997 and
-                  ticker.price <= support * 1.001 and
+                  if support * 0.97 <= last.close < support * 0.997 and
                   peak.high >= rebound and retrace_pct >= min_retrace and
                   volume_ratio >= min_volume and
                   (not requires_trend or
                    (last.close < prior[-1].close and
                     prior[-1].close <= prior[-2].close * 1.002))), None)
-    if not (level and pump_pct >= SHORT_MIN_PUMP_PCT and
-            retrace_pct <= SHORT_MAX_RETRACE_PCT and
-            base_route_pct >= SHORT_MIN_ROUTE_PCT and
-            reward_risk >= SHORT_MIN_REWARD_RISK and risk_pct <= SHORT_MAX_RISK_PCT):
+    if not level:
         return None
     support, description = level
-    return {
-        "exchange": "BingX", "symbol": ticker.symbol, "stage": "reversal",
-        "focus_watch": True, "focus_id": setup["id"], "focus_support": support,
-        "observed_utc": utc(now_ms), "last_closed_utc": utc(closed_at),
-        "event_utc": utc(closed_at), "event_ms": closed_at - FIVE_MINUTES,
-        "peak_utc": utc(peak.start_ms), "peak_ms": peak.start_ms,
-        "peak": peak.high, "pump_base": base, "pump_target": pump_target,
-        "base_route_pct": round(base_route_pct, 1),
-        "main_target": entry * (1 - SHORT_MIN_ROUTE_PCT / 100),
-        "route_pct": SHORT_MIN_ROUTE_PCT, "reward_risk": round(reward_risk, 1),
-        "price": ticker.price, "pump_pct": round(pump_pct, 1),
-        "rebound3h_pct": None, "retrace_pct": round(retrace_pct, 1),
-        "range24_pct": round(ticker.range_pct, 1),
-        "turnover_usdt": round(ticker.turnover_usdt),
-        "spread_pct": round(ticker.spread_pct, 3),
-        "volume_ratio": round(volume_ratio, 2),
-        "reversal_type": description,
-        "level": support, "entry": entry, "stop": stop,
-        "target1": entry * (1 - SHORT_MIN_ROUTE_PCT / 100),
-        "risk_pct": round(risk_pct, 2), "actionable": True,
-        "historical_high": None, "old_peak_multiple": None,
-    }
+    # The aggregate candle closes 10 minutes after its first five-minute bar.
+    event = Bar(last.start_ms + 2 * FIVE_MINUTES, last.open, last.high,
+                last.low, last.close, last.volume)
+    return focused_short_signal(ticker, setup, now_ms, peak, event,
+                                peak.high * 1.005, support, volume_ratio,
+                                description, SHORT_MAX_RETRACE_PCT)
 
 
 def evaluate(ticker: Ticker, bars: list[Bar], now_ms: int,
