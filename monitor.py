@@ -154,8 +154,9 @@ class BingX:
             raise ValueError("BingX contract list unavailable")
         self.price_precisions = {str(row.get("symbol")): int(row["pricePrecision"])
                                  for row in rows if row.get("pricePrecision") is not None}
-        return {str(row.get("symbol")) for row in rows
-                if row.get("status") == 1 and str(row.get("apiStateOpen", "")).lower() == "true"}
+        # apiStateOpen controls API order placement, not public market data or
+        # the user's ability to trade manually in the BingX app.
+        return {str(row.get("symbol")) for row in rows if row.get("status") == 1}
 
     def bars(self, symbol: str, interval: str, limit: int,
              end_ms: int | None = None) -> list["Bar"]:

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import run_monitor
-from monitor import (Bar, FOCUS_START_MS, Ticker, candidates, confirm_momentum,
+from monitor import (Bar, BingX, FOCUS_START_MS, Ticker, candidates, confirm_momentum,
                      evaluate, evaluate_focused_short, evaluate_momentum,
                      old_peak, prior_daily_peak,
                      scan_market, updated_price_snapshots)
@@ -40,6 +40,17 @@ class MonitorTests(unittest.TestCase):
         tickers.append(Ticker("VELVET-USDT", 1, 1.01, 1, 200_000, 0.999, 1.001))
         chosen = candidates(tickers, {ticker.symbol for ticker in tickers})
         self.assertEqual(len(chosen), 41)
+
+    def test_active_manual_contract_is_scanned_when_api_orders_are_disabled(self):
+        client = BingX()
+        with patch.object(client, "get", return_value=[
+                {"symbol": "POWER-USDT", "status": 1,
+                 "apiStateOpen": "false", "pricePrecision": 5},
+                {"symbol": "ZETA-USDT", "status": 1,
+                 "apiStateOpen": "true", "pricePrecision": 5},
+                {"symbol": "OLD-USDT", "status": 0,
+                 "apiStateOpen": "true", "pricePrecision": 5}]):
+            self.assertEqual(client.contracts(), {"POWER-USDT", "ZETA-USDT"})
 
     def test_focused_zeta_needs_future_closed_break_and_sends_once(self):
         start = FOCUS_START_MS
