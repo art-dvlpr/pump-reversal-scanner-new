@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 BASE = "https://open-api.bingx.com"
 FIVE_MINUTES = 300_000
 DAY = 86_400_000
-PINNED = {"VELVET-USDT", "BAT-USDT"}
+PINNED = {"VELVET-USDT", "BAT-USDT", "POWER-USDT", "ZETA-USDT"}
 USER_AGENT = "BingX-public-market-research/2.0"
 SHORT_MIN_OLD_PEAK_MULTIPLE = 3
 SHORT_MIN_PUMP_PCT = 40
@@ -28,6 +28,20 @@ SHORT_MAX_RETRACE_PCT = 12
 SHORT_MIN_ROUTE_PCT = 20
 SHORT_MIN_REWARD_RISK = 2.5
 SHORT_MAX_RISK_PCT = 12
+# One-off watches for the two live pumps requested on 7 December. These
+# levels expire with this setup; they are not general market parameters.
+FOCUSED_SHORTS = {
+    "POWER-USDT": {"id": "2026-12-07-power", "base": 0.08194,
+                   "levels": (
+                       (0.168, 0.172, 3.0, 1.2, False, "неудачный отскок и пробой опоры"),
+                       (0.1648, 0.166, 1.0, 1.5, True, "ускорение снижения после локального пика"),
+                   )},
+    "ZETA-USDT": {"id": "2026-12-07-zeta", "base": 0.02983,
+                  "levels": ((0.04358, 0.04570, 3.0, 1.2, False,
+                              "пробой опоры после пика"),)},
+}
+FOCUS_START_MS = 1_796_648_400_000  # 2026-12-07 13:00 UTC
+FOCUS_END_MS = FOCUS_START_MS + 72 * 3_600_000
 
 
 def utc(ms: int) -> str:
@@ -242,6 +256,103 @@ def prior_daily_peak(daily: list[Bar], now_ms: int) -> float | None:
     """
     eligible = [bar.high for bar in daily if bar.start_ms < now_ms - 2 * DAY and bar.high > 0]
     return max(eligible) if eligible else None
+
+
+def closed_fifteen_minute_bars(bars: list[Bar], now_ms: int) -> list[Bar]:
+    """Aggregate only three consecutive, complete five-minute bars."""
+    buckets: dict[int, dict[int, Bar]] = {}
+    for bar in closed_bars(bars, now_ms):
+        bucket = bar.start_ms // 900_000 * 900_000
+        buckets.setdefault(bucket, {})[bar.start_ms] = bar
+    result = []
+    for start, members in sorted(buckets.items()):
+        if start + 900_000 > now_ms:
+            continue
+        expected = [start + offset * FIVE_MINUTES for offset in range(3)]
+        if any(timestamp not in members for timestamp in expected):
+            continue
+        three = [members[timestamp] for timestamp in expected]
+        result.append(Bar(start, three[0].open, max(item.high for item in three),
+                          min(item.low for item in three), three[-1].close,
+                          sum(item.volume for item in three)))
+    return result
+
+
+def evaluate_focused_short(ticker: Ticker, bars: list[Bar], now_ms: int) -> dict | None:
+    """Confirm a fresh breakdown for the two time-limited, one-alert watches."""
+    setup = FOCUSED_SHORTS.get(ticker.symbol)
+    if not setup or not FOCUS_START_MS <= now_ms <= FOCUS_END_MS:
+        return None
+    candles = closed_fifteen_minute_bars(bars, now_ms)
+    if len(candles) < 13:
+        return None
+    last = candles[-1]
+    closed_at = last.start_ms + 900_000
+    if last.start_ms < FOCUS_START_MS or now_ms - closed_at > 15 * 60_000:
+        return None
+    if not (last.close < last.open and
+            last.close * 0.98 <= ticker.price <= last.close * 1.01):
+        return None
+    prior = candles[-13:-1]
+    positive_volume = [item.volume for item in prior if item.volume > 0]
+    if len(positive_volume) < 8:
+        return None
+    median_volume = statistics.median(positive_volume)
+    volume_ratio = last.volume / median_volume
+    if ticker.turnover_usdt < 300_000 or ticker.spread_pct > 0.5:
+        return None
+    since_start = [item for item in candles if item.start_ms >= FOCUS_START_MS]
+    if not since_start:
+        return None
+    peak = max(since_start, key=lambda item: item.high)
+    if peak.start_ms > last.start_ms:
+        return None
+    base = setup["base"]
+    pump_pct = 100 * (peak.high / base - 1)
+    retrace_pct = 100 * (1 - last.close / peak.high)
+    entry = last.close
+    stop = peak.high * 1.005
+    risk_pct = 100 * (stop / entry - 1)
+    pump_target = base + 0.1 * (peak.high - base)
+    base_route_pct = 100 * (1 - pump_target / entry)
+    reward_risk = (SHORT_MIN_ROUTE_PCT / risk_pct) if risk_pct > 0 else 0
+    level = next(((support, description) for support, rebound, min_retrace,
+                  min_volume, requires_trend, description in setup["levels"]
+                  if support * 0.97 <= entry < support * 0.997 and
+                  ticker.price <= support * 1.001 and
+                  peak.high >= rebound and retrace_pct >= min_retrace and
+                  volume_ratio >= min_volume and
+                  (not requires_trend or
+                   (last.close < prior[-1].close and
+                    prior[-1].close <= prior[-2].close * 1.002))), None)
+    if not (level and pump_pct >= SHORT_MIN_PUMP_PCT and
+            retrace_pct <= SHORT_MAX_RETRACE_PCT and
+            base_route_pct >= SHORT_MIN_ROUTE_PCT and
+            reward_risk >= SHORT_MIN_REWARD_RISK and risk_pct <= SHORT_MAX_RISK_PCT):
+        return None
+    support, description = level
+    return {
+        "exchange": "BingX", "symbol": ticker.symbol, "stage": "reversal",
+        "focus_watch": True, "focus_id": setup["id"], "focus_support": support,
+        "observed_utc": utc(now_ms), "last_closed_utc": utc(closed_at),
+        "event_utc": utc(closed_at), "event_ms": closed_at - FIVE_MINUTES,
+        "peak_utc": utc(peak.start_ms), "peak_ms": peak.start_ms,
+        "peak": peak.high, "pump_base": base, "pump_target": pump_target,
+        "base_route_pct": round(base_route_pct, 1),
+        "main_target": entry * (1 - SHORT_MIN_ROUTE_PCT / 100),
+        "route_pct": SHORT_MIN_ROUTE_PCT, "reward_risk": round(reward_risk, 1),
+        "price": ticker.price, "pump_pct": round(pump_pct, 1),
+        "rebound3h_pct": None, "retrace_pct": round(retrace_pct, 1),
+        "range24_pct": round(ticker.range_pct, 1),
+        "turnover_usdt": round(ticker.turnover_usdt),
+        "spread_pct": round(ticker.spread_pct, 3),
+        "volume_ratio": round(volume_ratio, 2),
+        "reversal_type": description,
+        "level": support, "entry": entry, "stop": stop,
+        "target1": entry * (1 - SHORT_MIN_ROUTE_PCT / 100),
+        "risk_pct": round(risk_pct, 2), "actionable": True,
+        "historical_high": None, "old_peak_multiple": None,
+    }
 
 
 def evaluate(ticker: Ticker, bars: list[Bar], now_ms: int,
@@ -485,6 +596,8 @@ def scan_market(client: BingX, now_ms: int, history: dict,
 
     def inspect(ticker: Ticker) -> tuple[dict | None, dict | None, tuple[str, dict] | None]:
         bars = client.bars(ticker.symbol, "5m", 400)
+        if ticker.symbol in FOCUSED_SHORTS and FOCUS_START_MS <= now_ms <= FOCUS_END_MS:
+            return evaluate_focused_short(ticker, bars, now_ms), None, None
         old = history.get(ticker.symbol)
         update = None
         high = old.get("high") if old else None

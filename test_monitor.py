@@ -8,8 +8,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import run_monitor
-from monitor import (Bar, Ticker, candidates, confirm_momentum, evaluate,
-                     evaluate_momentum, old_peak, prior_daily_peak,
+from monitor import (Bar, FOCUS_START_MS, Ticker, candidates, confirm_momentum,
+                     evaluate, evaluate_focused_short, evaluate_momentum,
+                     old_peak, prior_daily_peak,
                      scan_market, updated_price_snapshots)
 from run_monitor import (book_slippage_pct, mark_sent, message, refresh_entry,
                          select_alerts, short_target)
@@ -39,6 +40,76 @@ class MonitorTests(unittest.TestCase):
         tickers.append(Ticker("VELVET-USDT", 1, 1.01, 1, 200_000, 0.999, 1.001))
         chosen = candidates(tickers, {ticker.symbol for ticker in tickers})
         self.assertEqual(len(chosen), 41)
+
+    def test_focused_zeta_needs_future_closed_break_and_sends_once(self):
+        start = FOCUS_START_MS
+        bars = [Bar(start - (36 - index) * FIVE, 0.044, 0.0441,
+                    0.0439, 0.044, 1000) for index in range(36)]
+        bars += [Bar(start + index * FIVE, 0.044, 0.04635 if index == 0 else 0.045,
+                     0.0439, 0.045 if index == 0 else 0.044, 1000)
+                 for index in range(6)]
+        bars += [Bar(start + (6 + index) * FIVE, 0.044 - index * 0.0002,
+                     0.044, 0.0433, 0.0438 - index * 0.0002, 2000)
+                 for index in range(3)]
+        ticker = Ticker("ZETA-USDT", 0.0434, 0.04635, 0.02938,
+                        2_000_000, 0.04339, 0.04341, start + 45 * 60_000)
+        self.assertIsNone(evaluate_focused_short(ticker, bars, start + 43 * 60_000))
+        result = evaluate_focused_short(ticker, bars, start + 45 * 60_000)
+        self.assertIsNotNone(result)
+        self.assertTrue(result["focus_watch"])
+        self.assertGreaterEqual(result["base_route_pct"], 20)
+        state = {"episodes": {}}
+        self.assertEqual(select_alerts([result], state, start + 45 * 60_000), [result])
+        book = {"T": start + 45 * 60_000,
+                "bids": [["0.04339", "100000"]],
+                "asks": [["0.04341", "100000"]]}
+        refreshed = refresh_entry(result, ticker, book, start + 45 * 60_000)
+        self.assertIn("#SHORT", message(refreshed))
+        self.assertGreaterEqual(100 * (1 - refreshed["main_target"] /
+                                      refreshed["entry"]), 20 - 1e-9)
+        reclaimed = Ticker("ZETA-USDT", 0.0437, 0.04635, 0.02938,
+                           2_000_000, 0.04369, 0.04371, start + 45 * 60_000)
+        with self.assertRaisesRegex(ValueError, "support reclaimed"):
+            refresh_entry(result, reclaimed, book, start + 45 * 60_000)
+        mark_sent(result, state)
+        self.assertEqual(select_alerts([result], state, start + 50 * 60_000), [])
+
+    def test_focused_power_requires_rebound_and_does_not_chase_old_drop(self):
+        start = FOCUS_START_MS
+        bars = [Bar(start - (36 - index) * FIVE, 0.169, 0.1691,
+                    0.1689, 0.169, 1000) for index in range(36)]
+        bars += [Bar(start + index * FIVE, 0.169, 0.1691,
+                     0.1689, 0.169, 1000) for index in range(6)]
+        bars += [Bar(start + (6 + index) * FIVE, 0.169 - index * 0.0005,
+                     0.1691, 0.167, 0.1683 - index * 0.0005, 2000)
+                 for index in range(3)]
+        ticker = Ticker("POWER-USDT", 0.1673, 0.21707, 0.08125,
+                        23_000_000, 0.16729, 0.16731, start + 45 * 60_000)
+        self.assertIsNone(evaluate_focused_short(ticker, bars, start + 45 * 60_000))
+        bars[36] = Bar(start, 0.169, 0.1745, 0.1689, 0.173, 1000)
+        result = evaluate_focused_short(ticker, bars, start + 45 * 60_000)
+        self.assertIsNotNone(result)
+        self.assertGreater(result["stop"], result["entry"])
+        self.assertLess(result["retrace_pct"], 12)
+
+    def test_focused_power_can_alert_on_new_downward_break_without_rebound(self):
+        start = FOCUS_START_MS
+        bars = [Bar(start - (36 - index) * FIVE, 0.169, 0.1691,
+                    0.1689, 0.169, 1000) for index in range(36)]
+        bars += [Bar(start + index * FIVE, 0.169, 0.1691,
+                     0.1689, 0.169, 1000) for index in range(6)]
+        for index, (opened, closed) in enumerate(((0.168, 0.1666),
+                                                  (0.1666, 0.1652),
+                                                  (0.1652, 0.1643))):
+            bars.append(Bar(start + (6 + index) * FIVE, opened,
+                            opened + 0.0001, closed - 0.0001, closed, 2000))
+        ticker = Ticker("POWER-USDT", 0.1643, 0.21707, 0.08125,
+                        23_000_000, 0.16429, 0.16431, start + 45 * 60_000)
+        signal = evaluate_focused_short(ticker, bars, start + 45 * 60_000)
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal["reversal_type"],
+                         "ускорение снижения после локального пика")
+        self.assertGreaterEqual(signal["reward_risk"], 2.5)
 
     def test_gradual_hourly_move_below_eight_percent_is_deep_scanned(self):
         ticker = Ticker("SLOW-USDT", 1.035, 1.04, 1, 800_000, 1.034, 1.036)

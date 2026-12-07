@@ -61,8 +61,13 @@ def telegram_send(token: str, chat_id: str, message: str) -> int:
 
 def episode_for(signal: dict, episodes: dict, now_ms: int) -> dict:
     momentum = signal["stage"].startswith("momentum_")
-    symbol = signal["symbol"] + "#momentum" if momentum else signal["symbol"]
+    symbol = episode_key(signal)
     prior = episodes.get(symbol)
+    if signal.get("focus_watch"):
+        if not prior:
+            prior = {"started_ms": now_ms, "reversal_sent": False}
+            episodes[symbol] = prior
+        return prior
     if momentum:
         if not prior or now_ms - prior.get("started_ms", 0) >= 4 * 3_600_000:
             prior = {"started_ms": now_ms, "confirmed_sent": False}
@@ -79,9 +84,20 @@ def episode_for(signal: dict, episodes: dict, now_ms: int) -> dict:
     return prior
 
 
+def episode_key(signal: dict) -> str:
+    if signal.get("focus_watch"):
+        return signal["symbol"] + "#focus#" + signal["focus_id"]
+    return signal["symbol"] + "#momentum" if signal["stage"].startswith("momentum_") else signal["symbol"]
+
+
 def should_send(signal: dict, episode: dict, now_ms: int) -> bool:
     if not signal.get("actionable"):
         return False
+    if signal.get("focus_watch"):
+        return (signal["stage"] == "reversal" and not episode["reversal_sent"] and
+                signal.get("base_route_pct", 0) >= SHORT_MIN_ROUTE_PCT and
+                signal.get("reward_risk", 0) >= SHORT_MIN_REWARD_RISK and
+                0 <= now_ms - signal["event_ms"] <= 25 * 60_000)
     if signal["stage"] == "momentum_confirmed":
         return (not episode.get("confirmed_sent", False) and
                 signal.get("price_trigger") is True and
@@ -185,8 +201,9 @@ def message(signal: dict, context: dict | None = None) -> str:
                   f"путь к нему: {signal['base_route_pct']}%",
                   f"📊 Цель/риск: {signal['reward_risk']}R · "
                   f"потенциал до TP: {signal['route_pct']}% цены",
-                  f"🛑 <b>Отмена сценария:</b> {price(stop)} USDT "
-                  "(обновление пика)",
+                  f"🛑 <b>Отмена сценария:</b> {price(stop)} USDT " +
+                  ("(пробой локального максимума)" if signal.get("focus_watch")
+                   else "(обновление пика)"),
                   f"⚠️ До отмены: {signal['risk_pct']}% цены. "
                   "Размер позиции и решение о входе — вручную."])
     lines.extend(["━━━━━━━━━━━━━━━━━━",
@@ -225,7 +242,7 @@ def select_alerts(signals: list[dict], state: dict, now_ms: int) -> list[dict]:
 
 def mark_sent(signal: dict, state: dict) -> None:
     momentum = signal["stage"].startswith("momentum_")
-    key = signal["symbol"] + "#momentum" if momentum else signal["symbol"]
+    key = episode_key(signal)
     episode = state["episodes"][key]
     field = "confirmed_sent" if momentum else "reversal_sent"
     episode[field] = True
@@ -306,6 +323,8 @@ def refresh_entry(signal: dict, ticker, book: dict, now_ms: int) -> dict:
     else:
         if not signal["entry"] * 0.98 <= ticker.price <= signal["entry"] * 1.01:
             raise ValueError("price left short entry zone")
+        if signal.get("focus_watch") and ticker.price > signal["focus_support"] * 1.001:
+            raise ValueError("focused short support reclaimed")
         stop = short_stop(signal["stop"], signal.get("price_precision"))
         risk = 100 * (stop / ticker.price - 1)
         if not 0 < risk <= SHORT_MAX_RISK_PCT:
@@ -400,6 +419,8 @@ def main() -> int:
             continue
         try:
             strategy_version = os.environ.get("GITHUB_SHA", "local")
+            if signal.get("focus_watch"):
+                strategy_version += ":" + signal["focus_id"]
             record_alert(signal, context, int(time.time() * 1000), strategy_version)
             message_id = telegram_send(token, chat_id, message(signal, context))
             sent_at_ms = int(time.time() * 1000)
