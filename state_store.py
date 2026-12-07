@@ -75,6 +75,14 @@ class GitHubStateStore:
             return empty_state()
         self.sha = result.get("sha")
         self.branch_ready = True
+        # The Contents API omits inline content once a file exceeds 1 MiB.
+        # Its blob SHA still resolves to the complete file through Git Blobs.
+        if result.get("encoding") != "base64" or not result.get("content"):
+            if not self.sha:
+                raise RuntimeError("GitHub scanner state has no blob SHA")
+            result = self.api("GET", "/git/blobs/" + quote(self.sha))
+        if result.get("encoding") != "base64" or not result.get("content"):
+            raise RuntimeError("GitHub scanner state content unavailable")
         data = json.loads(base64.b64decode(result["content"]).decode("utf-8"))
         if data.get("version") != 2:
             raise ValueError("Incompatible GitHub scanner state")
